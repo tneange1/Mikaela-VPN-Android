@@ -457,6 +457,7 @@ fun RuleDialog(vm: AppVm, d: DomRule, onClose: () -> Unit, saveText: String = "Ð
     var act by remember { mutableStateOf(d.action) }
     var sel by remember { mutableStateOf(d.servers.toSet()) }
     var q by remember { mutableStateOf("") }
+    LaunchedEffect(act) { if (act == "server") while (true) { vm.pingLive(); delay(4000) } }
     AlertDialog(
         onDismissRequest = onClose,
         title = { Text(title) },
@@ -477,6 +478,8 @@ fun RuleDialog(vm: AppVm, d: DomRule, onClose: () -> Unit, saveText: String = "Ð
                             val on = s.tag in sel
                             Row(Modifier.fillMaxWidth().clickable { sel = if (on) sel - s.tag else sel + s.tag }.padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Text(s.flag, fontSize = 20.sp); Spacer(Modifier.width(8.dp)); Text(s.label, Modifier.weight(1f), maxLines = 1)
+                                val p = vm.pings[s.tag]
+                                if (p != null && p != -2) Text(if (p < 0) "â€”" else "$p Ð¼Ñ", fontSize = 12.sp, color = when { p < 0 -> MaterialTheme.colorScheme.onSurfaceVariant; p < 120 -> Ok; p < 250 -> Warn; else -> Bad })
                                 Checkbox(on, { sel = if (on) sel - s.tag else sel + s.tag })
                             }
                         }
