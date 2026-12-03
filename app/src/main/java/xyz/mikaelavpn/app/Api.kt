@@ -12,8 +12,6 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
-import java.net.InetSocketAddress
-import java.net.Socket
 import java.net.URI
 import java.net.URLEncoder
 import java.security.MessageDigest
@@ -339,43 +337,21 @@ object Api {
         return out
     }
 
-    // ---------- серверы (Xray JSON из панели) ----------
-    private val BAD = setOf("0.0.0.0", "127.0.0.1", "localhost", "::", "::1")
-    private fun isProxy(o: JSONObject) = o.optString("protocol").let { it.isNotEmpty() && it !in setOf("freedom", "blackhole", "dns", "loopback") }
-    private fun hostOf(o: JSONObject): Pair<String, Int>? {
-        val s = o.optJSONObject("settings") ?: return null
-        val v = s.optJSONArray("vnext")?.optJSONObject(0) ?: s.optJSONArray("servers")?.optJSONObject(0) ?: s
-        val a = v.optString("address"); if (a.isEmpty()) return null
-        return a to v.optInt("port", 443)
+    // ---------- серверы (Xray JSON из панели) — разбор в Rust-ядре ----------
+    private fun parseServers(text: String): Pair<List<Srv>, String?> {
+        val r = JSONObject(Core.servers(text))
+        r.optString("error").takeIf { it.isNotEmpty() }?.let { return emptyList<Srv>() to it }
+        val a = r.optJSONArray("list") ?: JSONArray()
+        val out = (0 until a.length()).mapNotNull { a.optJSONObject(it) }.map { e ->
+            val hs = e.optJSONArray("hosts") ?: JSONArray()
+            Srv(e.optString("tag"), e.optJSONObject("cfg") ?: JSONObject(), e.optString("proto"), e.optString("net"), e.optString("sec"),
+                (0 until hs.length()).mapNotNull { hs.optJSONObject(it) }.map { it.optString("host") to it.optInt("port", 443) },
+                e.optBoolean("auto"), e.optBoolean("udp"))
+        }
+        return out to (if (out.isEmpty()) (if (r.optInt("ph") > 0) "нет подходящих серверов (возможно, достигнут лимит устройств)" else "нет подходящих серверов") else null)
     }
 
-    fun buildServers(arr: JSONArray): List<Srv> {
-        val out = ArrayList<Srv>(); val seen = HashSet<String>()
-        for (i in 0 until arr.length()) {
-            val cfg = arr.optJSONObject(i) ?: continue
-            val outs = cfg.optJSONArray("outbounds") ?: continue
-            var prox = (0 until outs.length()).mapNotNull { outs.optJSONObject(it) }.filter { isProxy(it) }
-            if (prox.isEmpty()) continue
-            val bal = cfg.optJSONObject("routing")?.optJSONArray("balancers")?.optJSONObject(0)
-            val sel = bal?.optJSONArray("selector")
-            if (sel != null) {
-                val pre = (0 until sel.length()).map { sel.optString(it) }
-                val m = prox.filter { o -> pre.any { o.optString("tag").startsWith(it) } }
-                if (m.isNotEmpty()) prox = m
-            }
-            val hosts = prox.mapNotNull { hostOf(it) }.filter { it.first !in BAD }
-            if (hosts.isEmpty()) continue
-            val name = cfg.optString("remarks").ifEmpty { cfg.optString("ps").ifEmpty { "server" } }
-            var t = name; var n = 2; while (!seen.add(t)) t = "$name ${n++}"
-            val ss = prox[0].optJSONObject("streamSettings")
-            val net = ss?.optString("network").orEmpty().ifEmpty { "tcp" }
-            val sec = ss?.optString("security").orEmpty().let { if (it == "none") "" else it }
-            val proto = prox[0].optString("protocol")
-            out.add(Srv(t, cfg, proto.uppercase(), net.uppercase(), sec.uppercase(), hosts, bal != null && prox.size > 1,
-                proto.contains("hysteria", true) || net.contains("hysteria", true)))
-        }
-        return out
-    }
+    fun buildServers(arr: JSONArray): List<Srv> = parseServers(arr.toString()).first
 
     fun cachedServers(): List<Srv> = try { store.cache?.let { buildServers(JSONArray(it)) } ?: emptyList() } catch (e: Exception) { emptyList() }
 
@@ -393,13 +369,11 @@ object Api {
                     .header("x-device-model", Build.MODEL).build()
                 http.newCall(req).execute().use { r ->
                     val t = r.body?.string().orEmpty().trim()
-                    val arr = try { if (t.startsWith("[")) JSONArray(t) else JSONArray().put(JSONObject(t)) }
-                    catch (e: Exception) { last = "ответ не JSON (HTTP ${r.code})"; null }
-                    if (arr != null) {
-                        val l = buildServers(arr)
-                        if (l.isNotEmpty()) { store.cache = arr.toString(); store.subUrl = url; return@withContext l }
-                        last = "нет подходящих серверов (возможно, достигнут лимит устройств)"
+                    val (l, err) = parseServers(t)
+                    if (l.isNotEmpty()) {
+                        store.cache = if (t.startsWith("[")) t else "[$t]"; store.subUrl = url; return@withContext l
                     }
+                    last = if (err == "ответ не JSON") "ответ не JSON (HTTP ${r.code})" else err ?: "нет данных"
                 }
             } catch (e: Exception) { last = e.message ?: "ошибка сети" }
         }
@@ -409,16 +383,7 @@ object Api {
     /** Реальная задержка: приложение исключено из VPN, поэтому сокет идёт напрямую. */
     suspend fun ping(s: Srv): Int = withContext(Dispatchers.IO) {
         if (s.udp) return@withContext -2
-        var best = -1
-        for ((h, p) in s.hosts) {
-            try {
-                val t = System.nanoTime()
-                Socket().use { it.connect(InetSocketAddress(h, p), 3000) }
-                val ms = ((System.nanoTime() - t) / 1_000_000).toInt()
-                if (best < 0 || ms < best) best = ms
-            } catch (_: Exception) {}
-        }
-        best
+        Core.ping(JSONArray(s.hosts.map { JSONObject().put("host", it.first).put("port", it.second) }).toString(), 3000)
     }
 
     // ---------- маршрутизация ----------
@@ -458,107 +423,24 @@ object Api {
         store.pre = null
     }
 
-    /** «example.com» -> домен, «.ru» / «.рф» -> зона; пустая строка, если значение неверное. */
-    fun normDomain(s: String): String {
-        var v = s.trim().lowercase().removePrefix("https://").removePrefix("http://").split('/', ':', '?', '#')[0].trimStart('*')
-        val zone = v.startsWith(".")
-        v = v.trim('.')
-        val a = try { java.net.IDN.toASCII(v) } catch (_: Exception) { return "" }
-        if (v.isEmpty() || !Regex("^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$").matches(a) || (!zone && !a.contains('.'))) return ""
-        return (if (zone) "." else "") + v
-    }
-    private fun xrayDomain(v: String) = "domain:" + java.net.IDN.toASCII(v.trimStart('.'))
-
-    private fun nodesOf(cfg: JSONObject): List<JSONObject> {
-        val outs = cfg.optJSONArray("outbounds") ?: return emptyList()
-        val prox = (0 until outs.length()).mapNotNull { outs.optJSONObject(it) }.filter { isProxy(it) }
-        val sel = cfg.optJSONObject("routing")?.optJSONArray("balancers")?.optJSONObject(0)?.optJSONArray("selector")
-        if (sel != null) {
-            val pre = (0 until sel.length()).map { sel.optString(it) }
-            val m = prox.filter { o -> pre.any { o.optString("tag").startsWith(it) } }
-            if (m.isNotEmpty()) return m
-        }
-        return prox
-    }
+    /** «example.com» -> домен, «.ru» / «.рф» -> зона; пустая строка, если значение неверное (Rust-ядро). */
+    fun normDomain(s: String): String = Core.normDomain(s)
 
     const val XRAY_PORT = 10808
     const val PRE_PORT = 10810
 
-    private fun xrayFor(s: Srv, port: Int): JSONObject {
-        val c = JSONObject(s.cfg.toString())
-        c.remove("meta"); c.remove("remarks"); c.remove("remnawave")
-        c.put("log", JSONObject().put("loglevel", "warning"))
-        c.put("inbounds", JSONArray().put(JSONObject().put("tag", "socks").put("listen", "127.0.0.1").put("port", port).put("protocol", "socks")
-            .put("settings", JSONObject().put("auth", "noauth").put("udp", true).put("ip", "127.0.0.1"))
-            .put("sniffing", JSONObject().put("enabled", true).put("routeOnly", true).put("destOverride", JSONArray(listOf("http", "tls", "quic"))))))
-        return c
-    }
-
-    private fun socksOut(tag: String, port: Int) = JSONObject().put("type", "socks").put("tag", tag).put("server", "127.0.0.1").put("server_port", port).put("version", "5")
-
     /**
-     * Сессия VPN: набор процессов Xray (основной + по одному на каждый сервер из правил «на сервер», все на SOCKS localhost)
-     * и конфиг sing-box (TUN, правила по приложениям и доменам). Как в Windows-версии.
+     * Сессия VPN (Rust-ядро): набор процессов Xray (основной + по одному на каждый сервер из правил «на сервер»,
+     * все на SOCKS localhost) и конфиг sing-box (TUN, правила по приложениям и доменам). Как в Windows и Linux.
      */
     fun buildSession(s: Srv, rt: Routing, all: List<Srv> = emptyList()): String {
-        val xray = JSONArray().put(JSONObject().put("port", XRAY_PORT).put("cfg", xrayFor(s, XRAY_PORT)))
-        val outs = JSONArray().put(socksOut("xray", XRAY_PORT)).put(JSONObject().put("type", "direct").put("tag", "direct"))
+        val sub = store.cache ?: JSONArray((all.ifEmpty { listOf(s) }).map { it.cfg }).toString()
         val rules = JSONArray()
-        rules.put(JSONObject().put("action", "sniff"))
-        rules.put(JSONObject().put("protocol", "dns").put("action", "hijack-dns"))
-        // QUIC через Xray-UDP не отвечает: отбиваем, браузеры сразу уходят на TCP
-        rules.put(JSONObject().put("protocol", "quic").put("action", "reject"))
-        rules.put(JSONObject().put("ip_is_private", true).put("outbound", "direct"))
-
-        // «на сервер»: у каждого уникального сервера свой Xray; несколько серверов в правиле — группа urltest
-        val ports = LinkedHashMap<String, Int>()
-        class G(val servers: List<String>) { val pk = ArrayList<String>(); val dom = ArrayList<String>() }
-        val groups = LinkedHashMap<String, G>()
-        for (r in rt.apps.filter { it.action == "server" && it.servers.isNotEmpty() }) groups.getOrPut(r.servers.joinToString("|")) { G(r.servers) }.pk.add(r.value)
-        for (r in rt.rules.filter { it.action == "server" && it.servers.isNotEmpty() }) groups.getOrPut(r.servers.joinToString("|")) { G(r.servers) }.dom.add(java.net.IDN.toASCII(r.value.trimStart('.')))
-        var gi = 0
-        for (g in groups.values) {
-            val tags = ArrayList<String>()
-            for (tag in g.servers) {
-                val srv = all.firstOrNull { it.tag == tag } ?: continue
-                val port = ports.getOrPut(tag) {
-                    val p = PRE_PORT + ports.size
-                    xray.put(JSONObject().put("port", p).put("cfg", xrayFor(srv, p)))
-                    outs.put(socksOut("pre-" + (p - PRE_PORT), p)); p
-                }
-                tags.add("pre-" + (port - PRE_PORT))
-            }
-            val rule = JSONObject()
-            if (g.pk.isNotEmpty()) rule.put("package_name", JSONArray(g.pk))
-            if (g.dom.isNotEmpty()) rule.put("domain_suffix", JSONArray(g.dom))
-            if (tags.isEmpty()) rule.put("action", "reject")   // серверов правила нет в подписке: трафик блокируется
-            else if (tags.size == 1) rule.put("outbound", tags[0])
-            else {
-                val gt = "grp-" + gi++
-                outs.put(JSONObject().put("type", "urltest").put("tag", gt).put("outbounds", JSONArray(tags))
-                    .put("url", "https://www.gstatic.com/generate_204").put("interval", "1m").put("tolerance", 50).put("interrupt_exist_connections", false))
-                rule.put("outbound", gt)
-            }
-            // если в правиле и приложения, и домены, sing-box требует совпадения обоих условий: разносим на два правила
-            if (g.pk.isNotEmpty() && g.dom.isNotEmpty()) {
-                val r1 = JSONObject(rule.toString()); r1.remove("domain_suffix")
-                val r2 = JSONObject(rule.toString()); r2.remove("package_name")
-                rules.put(r1); rules.put(r2)
-            } else rules.put(rule)
-        }
-        val dp = rt.apps.filter { it.action == "direct" }.map { it.value }
-        if (dp.isNotEmpty()) rules.put(JSONObject().put("package_name", JSONArray(dp)).put("outbound", "direct"))
-        val dd = rt.rules.filter { it.action == "direct" }.map { java.net.IDN.toASCII(it.value.trimStart('.')) }
-        if (dd.isNotEmpty()) rules.put(JSONObject().put("domain_suffix", JSONArray(dd)).put("outbound", "direct"))
-
-        val sb = JSONObject()
-            .put("log", JSONObject().put("level", "warn").put("timestamp", false))
-            .put("dns", JSONObject().put("servers", JSONArray().put(JSONObject().put("type", "tcp").put("tag", "dns-remote").put("server", "1.1.1.1").put("detour", "xray"))).put("final", "dns-remote").put("strategy", "ipv4_only"))
-            .put("inbounds", JSONArray().put(JSONObject().put("type", "tun").put("tag", "tun-in").put("address", JSONArray(listOf("172.19.0.1/30", "fdfe:dcba:9876::1/126")))
-                .put("auto_route", true).put("stack", "gvisor").put("mtu", 1500)))
-            .put("outbounds", outs)
-            .put("route", JSONObject().put("rules", rules).put("final", "xray").put("auto_detect_interface", false).put("find_process", true))
-        return JSONObject().put("xray", xray).put("sb", sb).toString()
+        for (r in rt.apps) rules.put(JSONObject().put("kind", "app").put("value", r.value).put("action", r.action).put("servers", JSONArray(r.servers)))
+        for (r in rt.rules) rules.put(JSONObject().put("kind", "domain").put("value", r.value).put("action", r.action).put("servers", JSONArray(r.servers)))
+        val out = JSONObject(Core.session(sub, s.tag, rules.toString(), JSONObject().put("xray_port", XRAY_PORT).put("pre_port", PRE_PORT).toString()))
+        out.optString("error").takeIf { it.isNotEmpty() }?.let { throw Exception("Не удалось собрать конфиг: $it") }
+        return out.toString()
     }
 
     // ---------- обновления приложения ----------

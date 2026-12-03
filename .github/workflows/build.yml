@@ -15,6 +15,8 @@ jobs:
       - uses: actions/setup-java@v5
         with: { distribution: temurin, java-version: 17 }
 
+      - uses: Swatinem/rust-cache@v2
+
       - uses: actions/setup-go@v5
         with: { go-version: stable, cache: false }
 
@@ -54,6 +56,15 @@ jobs:
           cp "$RUNNER_TEMP/xr/xray" app/src/main/jniLibs/arm64-v8a/libxray.so
           chmod 755 app/src/main/jniLibs/arm64-v8a/libxray.so
           file app/src/main/jniLibs/arm64-v8a/libxray.so || true
+          ls -la app/src/main/jniLibs/arm64-v8a
+
+      - name: Rust-ядро (libmikaela.so, arm64)
+        run: |
+          set -ex
+          rustup target add aarch64-linux-android
+          cargo install cargo-ndk --locked
+          cargo test -p mikaela-core
+          cargo ndk -t arm64-v8a -P 26 -o app/src/main/jniLibs build --release -p mikaela-jni
           ls -la app/src/main/jniLibs/arm64-v8a
 
       - name: Geo data

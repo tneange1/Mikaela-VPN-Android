@@ -1,0 +1,15 @@
+[package]
+name = "mikaela-jni"
+version = "2.0.0"
+edition = "2021"
+description = "Mikaela VPN: Rust-ядро для Android (JNI)"
+license = "MIT"
+
+[lib]
+name = "mikaela"
+crate-type = ["cdylib"]
+
+[dependencies]
+mikaela-core = { path = "../core" }
+jni = "0.21"
+serde_json = { version = "1", features = ["preserve_order"] }
